@@ -29,7 +29,7 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 APP_NAME = "EtherDrop"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 GITHUB_REPOSITORY = "JaafarTanoukhi/EtherDrop"
 RELEASE_ASSET = "EtherDrop.exe"
 PROTOCOL_VERSION = 3
