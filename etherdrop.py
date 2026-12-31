@@ -18,9 +18,10 @@ import threading
 import time
 import uuid
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -591,13 +592,15 @@ class IncomingTransferDecision:
     ready: threading.Event = field(default_factory=threading.Event)
     destination: Path | None = None
     owner: int = 0
+    repair: bool = False
     reason: str = "Transfer declined by the receiver."
 
-    def accept(self, destination: Path, owner: int = 0) -> None:
+    def accept(self, destination: Path, owner: int = 0, repair: bool = False) -> None:
         if self.ready.is_set():
             return
         self.destination = destination
         self.owner = owner
+        self.repair = repair
         self.ready.set()
 
     def reject(self, reason: str = "Transfer declined by the receiver.") -> None:
@@ -1339,9 +1342,49 @@ class ReceivedOutput:
                 path.unlink()
 
 
+def repair_target(root: Path, relative: Path) -> Path:
+    target = root / relative
+    if target.resolve() != target or not target.is_relative_to(root):
+        raise ValueError(f"Repair path leads outside the selected folder or through a link: {relative}")
+    return target
+
+
+class RepairOutput(ReceivedOutput):
+    def __init__(self, destination: Path, directories: list[Path]):
+        super().__init__(destination, "", False)
+        self.directories = directories
+
+    def _make_directory(self, directory: Path) -> None:
+        missing = []
+        while not directory.exists():
+            missing.append(directory)
+            directory = directory.parent
+        if not directory.is_dir():
+            raise NotADirectoryError(str(directory))
+        for path in reversed(missing):
+            path.mkdir()
+            self.created.add(path)
+
+    def commit_file(self, relative: Path, staged: Path) -> None:
+        target = repair_target(self.root, relative)
+        self._make_directory(target.parent)
+        existed = target.exists()
+        staged.replace(target)
+        if not existed:
+            self.created.add(target)
+
+    def save(self, cancel_event: threading.Event, owner: int) -> None:
+        for directory in self.directories:
+            if cancel_event.is_set():
+                raise TransferCancelled("Folder repair cancelled.")
+            self._make_directory(repair_target(self.root, directory))
+        self._remove_staging()
+
+
 def build_transfer_items(
     paths: list[Path],
     cancel_event: threading.Event | None = None,
+    directories: list[str] | None = None,
 ) -> tuple[list[TransferItem], int]:
     items: list[TransferItem] = []
     total = 0
@@ -1377,6 +1420,8 @@ def build_transfer_items(
                 if cancel_event and cancel_event.is_set():
                     raise TransferCancelled("Transfer cancelled while scanning selected files.")
                 dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+                if directories is not None and len(paths) == 1 and Path(dirpath) != selected:
+                    directories.append(Path(dirpath).relative_to(selected).as_posix())
                 for filename in filenames:
                     if cancel_event and cancel_event.is_set():
                         raise TransferCancelled("Transfer cancelled while scanning selected files.")
@@ -1624,6 +1669,60 @@ class TransferChannel:
         close_transfer_socket(self.sock)
 
 
+def send_repair_list(channel, kind, entries) -> None:
+    batch = []
+    size = 0
+    for entry in entries:
+        entry_size = len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 1
+        if batch and (len(batch) == 128 or size + entry_size > MAX_CONTROL_FRAME // 2):
+            channel.send({"type": kind, "entries": batch})
+            batch, size = [], 0
+        batch.append(entry)
+        size += entry_size
+    if batch:
+        channel.send({"type": kind, "entries": batch})
+    channel.send({"type": kind, "entries": []})
+
+
+def receive_repair_list(receive, kind, first=None):
+    frame = receive() if first is None else first
+    while True:
+        if frame.get("type") != kind or not isinstance(frame.get("entries"), list):
+            raise ValueError("Invalid folder repair response.")
+        if not frame["entries"]:
+            return
+        yield from frame["entries"]
+        frame = receive()
+
+
+def repair_indexes(entries, count):
+    last = -1
+    for index in entries:
+        if type(index) is not int or not last < index < count:
+            raise ValueError("Invalid file index in folder repair response.")
+        yield index
+        last = index
+
+
+def repair_file_digest(path: Path, buffer: memoryview, channel, cancel_event) -> str:
+    before = path.stat()
+    digest = hashlib.sha256()
+    with path.open("rb", buffering=0) as source:
+        while True:
+            if cancel_event.is_set():
+                raise TransferCancelled("Folder repair cancelled.")
+            if channel.closed.is_set():
+                raise TransferInterrupted("Connection interrupted while checking files.")
+            count = source.readinto(buffer)
+            if not count:
+                break
+            digest.update(buffer[:count])
+    after = path.stat()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise RuntimeError(f"File changed while checking it: {path}")
+    return digest.hexdigest()
+
+
 @dataclass
 class IncomingTransfer:
     offer: dict
@@ -1642,6 +1741,8 @@ class IncomingTransfer:
     result: dict | None = None
     cancel_reason: str = "Transfer cancelled by the receiver."
     aborted: bool = False
+    repair_entries: list[tuple[int, Path, int]] | None = None
+    repair_extras: list[str] = field(default_factory=list)
 
     @property
     def transfer_id(self) -> str:
@@ -1785,7 +1886,7 @@ class ReceiverService:
                     raise ValueError("Invalid EtherDrop connection.")
                 elif matched:
                     if any(offer.get(key) != existing.offer.get(key)
-                           for key in ("manifest", "total_bytes", "file_count", "verify", "wrap")):
+                           for key in ("manifest", "total_bytes", "file_count", "verify", "wrap", "repair")):
                         raise ValueError("The transfer contents have changed.")
                     session = existing
                 elif offer.get("resume"):
@@ -1803,7 +1904,8 @@ class ReceiverService:
                                   peer=offer.get("hostname") or "Other laptop", peer_ip=peer_ip,
                                   total=offer["total_bytes"], file_count=offer["file_count"],
                                   verify=offer["verify"], wrap=offer.get("wrap", True),
-                                  roots=offer.get("roots", []), decision=session.decision)
+                                  roots=offer.get("roots", []), decision=session.decision,
+                                  repair=bool(offer.get("repair")))
 
             if offer.get("type") in ("cancel", "abort"):
                 if session:
@@ -1840,6 +1942,10 @@ class ReceiverService:
                 except Exception as exc:
                     if session.cancel_event.is_set():
                         self._finish_cancel(session)
+                    elif session.decision.repair:
+                        session.aborted = True
+                        session.cancel_reason = str(exc)
+                        self._finish_cancel(session)
                     else:
                         self._finish(session, {"type": "error", "reason": str(exc)}, "failed",
                                      message=str(exc), error_type=type(exc).__name__,
@@ -1868,6 +1974,76 @@ class ReceiverService:
                     self.active_send_lock = None
             channel.close()
 
+    def _prepare_repair(self, channel: TransferChannel, session: IncomingTransfer) -> None:
+        destination = session.decision.destination.resolve()
+        if not session.offer.get("repair") or not destination.is_dir():
+            raise ValueError("Folder repair requires a supported sender and an existing destination folder.")
+        emit_transfer(self.events, session.transfer_id, "phase", phase="Checking files",
+                      message="Comparing the selected folder with the sender's copy.")
+        channel.send({"type": "repair"})
+        directories, files, candidates = [], [], []
+        expected = set()
+        for name, size in receive_repair_list(channel.receive, "repair_manifest"):
+            if session.cancel_event.is_set():
+                raise TransferCancelled(session.cancel_reason)
+            relative = safe_relative_path(name)
+            if os.name == "nt" and any(os.path.isreserved(part) for part in relative.parts):
+                raise ValueError(f"Invalid Windows path: {name}")
+            if relative in expected:
+                raise ValueError(f"Duplicate repair path: {name}")
+            expected.add(relative)
+            target = repair_target(destination, relative)
+            if size is None:
+                if target.exists() and not target.is_dir():
+                    raise ValueError(f"A local file is in the way of the folder {name}.")
+                directories.append(relative)
+            else:
+                if not isinstance(size, int) or size < 0:
+                    raise ValueError("Invalid repair file size.")
+                if target.exists():
+                    if not target.is_file():
+                        raise ValueError(f"A local folder is in the way of the file {name}.")
+                    if target.stat().st_size == size:
+                        candidates.append(len(files))
+                files.append((relative, size))
+
+        if len(files) != session.offer["file_count"] or sum(size for _, size in files) != session.offer["total_bytes"]:
+            raise ValueError("The repair manifest does not match the transfer offer.")
+        send_repair_list(channel, "repair_candidates", candidates)
+        buffer = memoryview(bytearray(BLOCK_SIZE))
+
+        def local_digests():
+            for index in candidates:
+                relative, _ = files[index]
+                target = repair_target(destination, relative)
+                yield index, repair_file_digest(target, buffer, channel, session.cancel_event)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            checked = executor.submit(lambda: list(local_digests()))
+            try:
+                remote_digests = list(receive_repair_list(channel.receive, "repair_hashes"))
+            except TransferInterrupted:
+                channel.close()
+                raise
+            matching = {index for (index, local), remote in zip(checked.result(), remote_digests, strict=True)
+                        if local == remote}
+
+        extras = []
+        for current, dirs, names in os.walk(destination, followlinks=False):
+            if session.cancel_event.is_set():
+                raise TransferCancelled(session.cancel_reason)
+            parent = Path(current)
+            for names_at_level, suffix in ((dirs, "/"), (names, "")):
+                for name in names_at_level:
+                    relative = (parent / name).relative_to(destination)
+                    if relative not in expected:
+                        extras.append(relative.as_posix() + suffix)
+            dirs[:] = [name for name in dirs if (parent / name).resolve() == parent / name]
+
+        session.output = RepairOutput(destination, directories)
+        session.repair_extras = sorted(extras, key=str.casefold)
+        session.repair_entries = [(i, path, size) for i, (path, size) in enumerate(files) if i not in matching]
+
     def _receive_transfer(self, channel: TransferChannel, session: IncomingTransfer) -> None:
         offer, decision = session.offer, session.decision
         tid = session.transfer_id
@@ -1891,16 +2067,27 @@ class ReceiverService:
             channel.send(session.result)
             return
 
-        resumed = session.output is not None
+        resumed = bool(session.started)
         if not resumed:
             destination = decision.destination.resolve()
-            destination.mkdir(parents=True, exist_ok=True)
-            session.output = ReceivedOutput(destination, str(offer.get("hostname") or "Other laptop"), bool(offer.get("wrap", True)))
+            if decision.repair:
+                if session.repair_entries is None:
+                    self._prepare_repair(channel, session)
+            else:
+                destination.mkdir(parents=True, exist_ok=True)
+                session.output = ReceivedOutput(destination, str(offer.get("hostname") or "Other laptop"), bool(offer.get("wrap", True)))
             session.started = time.monotonic()
         output = session.output
+        repair = session.repair_entries
+        if repair is not None:
+            send_repair_list(channel, "repair_selection", (index for index, _, _ in repair))
+            count, total = len(repair), sum(size for _, _, size in repair)
+            verify = True
         if resumed:
             for relative, signature in session.saved_files.items():
-                info = (output.data_root / relative).stat()
+                staging = output.data_root / relative
+                path = repair_target(output.root, Path(relative)) if repair is not None and not staging.exists() else staging
+                info = path.stat()
                 if (info.st_size, info.st_mtime_ns) != signature:
                     raise RuntimeError(f"Received file changed during interruption: {relative}. Send the transfer again.")
         disk = shutil.disk_usage(output.destination)
@@ -1910,7 +2097,7 @@ class ReceiverService:
                       index=session.index, socket=socket_diagnostics(channel.sock), storage={
                           "Receiver volume total": human_bytes(disk.total),
                           "Receiver volume free before transfer": human_bytes(disk.free),
-                      })
+                      }, repair=repair is not None)
         channel.send({"type": "accept", "destination": str(output.root), "disk_total": disk.total,
                       "disk_free": disk.free, "index": session.index, "offset": session.offset, "done": session.done})
 
@@ -1926,6 +2113,8 @@ class ReceiverService:
             size = int(meta["size"])
             if size < 0 or int(meta.get("offset", 0)) != session.offset:
                 raise ValueError("Invalid file size or resume position.")
+            if repair is not None and (relative, size) != repair[session.index][1:]:
+                raise ValueError("The received file does not match the repair plan.")
             current = {"path": relative.as_posix(), "size": size}
             if session.current and current != session.current:
                 raise ValueError("The resumed file does not match the original transfer.")
@@ -1972,6 +2161,10 @@ class ReceiverService:
                 digest = session.hasher.hexdigest()
                 if trailer.get("type") != "hash" or digest != trailer.get("sha256"):
                     raise RuntimeError(f"SHA-256 verification failed for {relative.as_posix()}")
+            if repair is not None:
+                if session.cancel_event.is_set():
+                    raise TransferCancelled(session.cancel_reason)
+                output.commit_file(relative, received_file)
             # Save the checkpoint before acknowledging it: a lost ACK skips this file on reconnect.
             session.index += 1
             session.offset = 0
@@ -1984,7 +2177,9 @@ class ReceiverService:
             raise ValueError("Transfer did not end correctly.")
         if session.cancel_event.is_set():
             raise TransferCancelled(session.cancel_reason)
-        if not output.wrap:
+        if repair is not None:
+            output.save(session.cancel_event, decision.owner)
+        elif not output.wrap:
             emit_transfer(self.events, tid, "phase", phase="Saving files",
                           message="Saving to the chosen destination. Resolve any Windows replace/skip prompts on the receiver.")
             saving_finished = threading.Event()
@@ -2006,8 +2201,12 @@ class ReceiverService:
             raise TransferCancelled(session.cancel_reason)
         elapsed = max(time.monotonic() - session.started, 0.001)
         # Cache completion before sending its ACK, so reconnecting never repeats the Windows save.
+        summary = {}
+        if repair is not None:
+            summary = {"repaired": len(repair), "matching": offer["file_count"] - len(repair),
+                       "extras": session.repair_extras}
         self._finish(session, {"type": "done_ok"}, "done", done=session.done,
-                     average_bps=session.done / elapsed, destination=str(output.root))
+                     average_bps=session.done / elapsed, destination=str(output.root), **summary)
         channel.send(session.result)
 
 
@@ -2082,27 +2281,59 @@ class Sender:
                     channel.close()
             time.sleep(RECONNECT_DELAY)
 
+    def _offer_repair_manifest(self, channel, response, items, directories, digests) -> None:
+        def entries():
+            for directory in directories:
+                yield directory, None
+            for item in items:
+                yield item.relative.partition("/")[2], item.size
+
+        send_repair_list(channel, "repair_manifest", entries())
+        buffer = memoryview(bytearray(BLOCK_SIZE))
+
+        def hashes():
+            for index in repair_indexes(receive_repair_list(response, "repair_candidates"), len(items)):
+                item = items[index]
+                info = item.source.stat()
+                if (info.st_size, info.st_mtime_ns) != (item.size, item.modified_ns):
+                    raise RuntimeError(f"Source file changed: {item.relative}. Send the transfer again.")
+                if item not in digests:
+                    digest = repair_file_digest(item.source, buffer, channel, self.cancel_event)
+                    info = item.source.stat()
+                    if (info.st_size, info.st_mtime_ns) != (item.size, item.modified_ns):
+                        raise RuntimeError(f"Source file changed: {item.relative}. Send the transfer again.")
+                    digests[item] = digest
+                yield digests[item]
+
+        send_repair_list(channel, "repair_hashes", hashes())
+
     def _send_worker(self, transfer_id: str, peer_ip: str, peer_name: str, paths: list[Path],
-                     verify: bool, prepared: tuple | None = None, wrap: bool = True) -> None:
+                     verify: bool, prepared: tuple | None = None, wrap: bool = True,
+                     directories=None, repair_digests=None) -> None:
         channel = None
         offered = False
         started = 0.0
         try:
             emit_transfer(self.events, transfer_id, "phase", phase="Scanning selected files", message="Reading names and sizes.")
-            items, total = prepared if prepared is not None else build_transfer_items(paths, self.cancel_event)
+            directories = [] if directories is None else directories
+            repair_digests = {} if repair_digests is None else repair_digests
+            offered_items, offered_total = prepared if prepared is not None else build_transfer_items(paths, self.cancel_event, directories)
             if self.cancel_event.is_set():
                 raise TransferCancelled("Transfer cancelled while scanning files.")
-            if not items:
+            if not offered_items:
                 raise RuntimeError("No transferable files were selected.")
-            roots = sorted({PurePosixPath(item.relative).parts[0] for item in items}, key=str.casefold)
-            manifest = hashlib.sha256(json.dumps([(i.relative, i.size, i.modified_ns) for i in items]).encode()).hexdigest()
+            roots = sorted({PurePosixPath(item.relative).parts[0] for item in offered_items}, key=str.casefold)
+            manifest = hashlib.sha256(json.dumps([(i.relative, i.size, i.modified_ns) for i in offered_items]).encode()).hexdigest()
+            repair_available = len(paths) == 1 and paths[0].is_dir()
             offer = {"magic": MAGIC, "type": "offer", "version": PROTOCOL_VERSION,
                      "transfer_id": transfer_id, "hostname": socket.gethostname(), "manifest": manifest,
-                     "total_bytes": total, "file_count": len(items), "verify": verify, "wrap": wrap, "roots": roots}
+                     "total_bytes": offered_total, "file_count": len(offered_items), "verify": verify, "wrap": wrap,
+                     "roots": roots, "repair": repair_available}
             emit_transfer(self.events, transfer_id, "prepared", peer=peer_name, peer_ip=peer_ip,
-                          total=total, file_count=len(items), verify=verify, wrap=wrap, roots=roots)
+                          total=offered_total, file_count=len(offered_items), verify=verify, wrap=wrap, roots=roots)
             emit_transfer(self.events, transfer_id, "phase", phase="Connecting", message=f"Connecting to {peer_name}.")
             retrying = False
+            total = offered_total
             while True:
                 if self.cancel_event.is_set():
                     raise TransferCancelled("Transfer cancelled by the sender.")
@@ -2151,6 +2382,24 @@ class Sender:
                     reply = response()
                     if reply.get("type") == "done_ok":
                         break
+                    if reply.get("type") in ("repair", "repair_selection") and not repair_available:
+                        raise ValueError("Only a single shared folder supports repair.")
+                    if reply.get("type") == "repair":
+                        emit_transfer(self.events, transfer_id, "phase", phase="Checking files",
+                                      message="Comparing files with the receiver's folder.")
+                        self._offer_repair_manifest(channel, response, offered_items, directories, repair_digests)
+                        reply = response()
+                        if reply.get("type") != "repair_selection":
+                            raise ValueError("The receiver did not send its repair selection.")
+                    repairing = reply.get("type") == "repair_selection"
+                    items = offered_items
+                    total = offered_total
+                    if repairing:
+                        indices = repair_indexes(receive_repair_list(response, "repair_selection", reply), len(offered_items))
+                        items = [replace(offered_items[i], relative=offered_items[i].relative.partition("/")[2]) for i in indices]
+                        total = sum(item.size for item in items)
+                        reply = response()
+                    transfer_verify = verify or repairing
                     if reply.get("type") != "accept":
                         raise RuntimeError("The receiver returned an invalid response.")
                     index, offset = int(reply["index"]), int(reply["offset"])
@@ -2158,17 +2407,17 @@ class Sender:
                     if not 0 <= index <= len(items) or (index < len(items) and not 0 <= offset <= items[index].size):
                         raise ValueError("The receiver returned an invalid resume position.")
                     if retrying:
-                        for item in items:
+                        for item in offered_items:
                             info = item.source.stat()
                             if (info.st_size, info.st_mtime_ns) != (item.size, item.modified_ns):
                                 raise RuntimeError(f"Source file changed during interruption: {item.relative}. Send the transfer again.")
                     emit_transfer(self.events, transfer_id, "resumed" if started else "start", direction="Sending",
-                                  peer=peer_name, peer_ip=peer_ip, total=total, file_count=len(items), verify=verify,
+                                  peer=peer_name, peer_ip=peer_ip, total=total, file_count=len(items), verify=transfer_verify,
                                   destination=reply["destination"], done=sent_total, index=index,
                                   socket=socket_diagnostics(channel.sock), storage={
                                       "Receiver volume total": human_bytes(reply["disk_total"]),
                                       "Receiver volume free before transfer": human_bytes(reply["disk_free"]),
-                                  })
+                                  }, repair=repairing)
                     if not started:
                         started = time.monotonic()
                     retrying = False
@@ -2181,7 +2430,7 @@ class Sender:
                             raise RuntimeError(f"Source file changed: {item.relative}. Send the transfer again.")
                         emit_transfer(self.events, transfer_id, "file_start", index=file_index + 1,
                                       file_count=len(items), path=item.relative, source=str(item.source), size=item.size)
-                        hasher = hashlib.sha256() if verify else None
+                        hasher = hashlib.sha256() if transfer_verify else None
                         with open(item.source, "rb", buffering=0) as source:
                             if offset and hasher:
                                 emit_transfer(self.events, transfer_id, "phase", phase="Preparing to resume",
@@ -2220,7 +2469,7 @@ class Sender:
                                                       current_file_done=file_done, current_file_size=item.size, current=item.relative)
                                         last_progress = now
                                 digest = hasher.hexdigest() if hasher else ""
-                                if verify:
+                                if transfer_verify:
                                     channel.send_file_frame({"type": "hash", "sha256": digest})
                         info = item.source.stat()
                         if (info.st_size, info.st_mtime_ns) != (item.size, item.modified_ns):
@@ -2231,7 +2480,7 @@ class Sender:
                                       path=item.relative, size=item.size, sha256=digest)
                         offset = 0
                     channel.send({"type": "done"})
-                    if not wrap:
+                    if not wrap and not repairing:
                         emit_transfer(self.events, transfer_id, "phase", phase="Waiting for receiver",
                                       message="The receiver is saving files. Resolve any Windows replace/skip prompts on that laptop.")
                     if response().get("type") != "done_ok":
@@ -2302,7 +2551,8 @@ class SenderGroup:
 
     def _prepare(self, recipients, paths, verify, wrap):
         try:
-            prepared = build_transfer_items(paths, self.cancel_event)
+            directories, repair_digests = [], {}
+            prepared = build_transfer_items(paths, self.cancel_event, directories)
             if not prepared[0]:
                 raise RuntimeError("No transferable files were selected.")
         except Exception as exc:
@@ -2322,7 +2572,8 @@ class SenderGroup:
                 emit_transfer(self.events, tid, "worker_stopped")
             else:
                 threading.Thread(target=worker._send_worker,
-                    args=(tid, peer["ip"], peer["name"], paths, verify, prepared, wrap), daemon=True).start()
+                    args=(tid, peer["ip"], peer["name"], paths, verify, prepared, wrap, directories, repair_digests),
+                    daemon=True).start()
 
     def cancel(self, transfer_id=None):
         with self.lock:
@@ -2417,6 +2668,7 @@ class TransferView(tk.Frame):
         self.detail_items: dict[str, str] = {}
         self.log_entries: list[str] = []
         self.accept_button: ttk.Button | None = None
+        self.repair_button: ttk.Button | None = None
 
         self.monitor_dpi, self.ui_scale = parent.monitor_dpi, parent.ui_scale
         self.configure(background=COLOR_BG)
@@ -2570,24 +2822,38 @@ class TransferView(tk.Frame):
             self.progress_area.pack(fill="x")
             self.metrics_card.pack(fill="x", pady=(22, 16))
 
-    def offer_destination_choice(self, callback) -> None:
+    def offer_destination_choice(self, callback, repair_callback=None) -> None:
         if self.accept_button:
             return
 
-        def choose() -> None:
+        def choose(action) -> None:
             if self.finished or self.cancel_requested:
                 return
-            self.accept_button.config(state="disabled")
-            callback()
+            self._set_offer_actions("disabled")
+            action()
 
         self.action_button.configure(text="Decline")
         self.accept_button = ttk.Button(
             self.actions,
             text="Choose destination & accept",
-            command=choose,
+            command=lambda: choose(callback),
             style="Cyan.TButton",
         )
         self.accept_button.pack(side="right", padx=(0, 8))
+        if repair_callback:
+            self.repair_button = ttk.Button(self.actions, text="Repair existing folder",
+                                            command=lambda: choose(repair_callback))
+            self.repair_button.pack(side="right", padx=(0, 8))
+
+    def _set_offer_actions(self, state):
+        for button in (self.accept_button, self.repair_button):
+            if button:
+                button.config(state=state)
+
+    def _hide_offer_actions(self):
+        for button in (self.accept_button, self.repair_button):
+            if button:
+                button.pack_forget()
 
     def set_detail(self, name: str, value) -> None:
         text_value = str(value)
@@ -2681,8 +2947,7 @@ class TransferView(tk.Frame):
 
         elif action == "start":
             self._show_progress()
-            if self.accept_button:
-                self.accept_button.pack_forget()
+            self._hide_offer_actions()
             self.action_button.configure(text="Cancel transfer")
             self.transfer_started_monotonic = time.monotonic()
             self.last_progress_monotonic = None
@@ -2700,7 +2965,10 @@ class TransferView(tk.Frame):
                     **data.get("storage", {}),
                 }
             )
-            self.set_phase("Transferring", "Both laptops accepted the transfer and are synchronized.")
+            if data.get("repair"):
+                self.set_phase("Repairing folder", "Transferring the files that need repair.")
+            else:
+                self.set_phase("Transferring", "Both laptops accepted the transfer and are synchronized.")
 
         elif action == "file_start":
             self.set_details(
@@ -2736,7 +3004,16 @@ class TransferView(tk.Frame):
             self.set_detail("Average speed", f"{human_bytes(data.get('average_bps', 0))}/s")
             if data.get("destination"):
                 self.set_detail("Receiver destination", data["destination"])
-            self._finish("Completed", "Transfer completed and was confirmed by both laptops.")
+            if "repaired" in data:
+                extras = data["extras"]
+                self.set_details({"Files repaired": data["repaired"], "Files already matching": data["matching"],
+                                  "Extra files and folders": len(extras)})
+                if extras:
+                    self.add_log("Extra files and folders in the selected folder\n" + "\n".join(extras))
+                self._finish("Completed", f"Repair complete. {data['repaired']} repaired · {data['matching']} already matched · "
+                             f"{len(extras)} extra" + (". See Details → Activity log for the list." if extras else "."))
+            else:
+                self._finish("Completed", "Transfer completed and was confirmed by both laptops.")
 
         elif action == "rejected":
             self._finish("Declined", str(data.get("message") or "Transfer declined."))
@@ -2820,13 +3097,10 @@ class TransferView(tk.Frame):
             }
         )
         self.add_log(message)
-        if self.accept_button:
-            self.accept_button.config(state="disabled")
         group_panel = self.close_callback is None
         self.action_button.config(text="Finished" if group_panel else "Done",
                                   state="disabled" if group_panel else "normal", style="Accent.TButton")
-        if self.accept_button:
-            self.accept_button.pack_forget()
+        self._hide_offer_actions()
 
     def _tick(self) -> None:
         if not self.winfo_exists() or self.finished:
@@ -2847,8 +3121,7 @@ class TransferView(tk.Frame):
         self.cancel_requested = True
         self.set_detail("Cancellation requested", datetime.now().astimezone().isoformat(timespec="seconds"))
         self.set_phase("Cancelling", "Stopping disk and network activity…")
-        if self.accept_button:
-            self.accept_button.config(state="disabled")
+        self._set_offer_actions("disabled")
         self.action_button.config(text="Cancelling…", state="disabled")
         self.cancel_callback()
 
@@ -3887,6 +4160,7 @@ class EtherDropApp(tk.Tk):
         transfer_id: str,
         decision: IncomingTransferDecision,
         dialog: TransferView,
+        repair: bool = False,
     ) -> None:
         if not dialog.winfo_exists() or transfer_id != self.active_transfer_id:
             decision.reject("The receiver window closed before a destination was selected.")
@@ -3897,7 +4171,7 @@ class EtherDropApp(tk.Tk):
         initial = self.last_destination if self.last_destination.exists() else Path.home()
         selected = filedialog.askdirectory(
             parent=dialog,
-            title="Choose where to save this incoming transfer",
+            title="Choose the existing folder to repair" if repair else "Choose where to save this incoming transfer",
             initialdir=str(initial),
             mustexist=True,
         )
@@ -3906,9 +4180,17 @@ class EtherDropApp(tk.Tk):
             return
         if selected:
             self.last_destination = Path(selected)
-            dialog.set_detail("Chosen destination parent", selected)
-            dialog.set_phase("Accepting", "Destination confirmed. Synchronizing acceptance with the sender…")
-            decision.accept(Path(selected), self.winfo_id())
+            if repair:
+                dialog._hide_offer_actions()
+                dialog.action_button.configure(text="Cancel transfer")
+                dialog.set_detail("Receiver destination", selected)
+                dialog.set_phase("Checking files", "Preparing to compare folders.")
+            else:
+                dialog.set_detail("Chosen destination parent", selected)
+                dialog.set_phase("Accepting", "Destination confirmed. Synchronizing acceptance with the sender…")
+            decision.accept(Path(selected), self.winfo_id(), repair=repair)
+        elif repair:
+            dialog._set_offer_actions("normal")
         else:
             dialog.set_phase("Declining", "No destination folder was selected; declining the transfer.")
             decision.reject("The receiver did not choose a destination folder.")
@@ -3960,7 +4242,8 @@ class EtherDropApp(tk.Tk):
                 "Review the offer, then choose where it will be saved. Nothing is accepted until you confirm.",
             )
             dialog.offer_destination_choice(
-                lambda: self._choose_incoming_destination(transfer_id, decision, dialog)
+                lambda: self._choose_incoming_destination(transfer_id, decision, dialog),
+                (lambda: self._choose_incoming_destination(transfer_id, decision, dialog, repair=True)) if data.get("repair") else None,
             )
             self.status_var.set(f"Incoming offer from {data.get('peer', 'peer')} — awaiting your destination choice.")
             return
@@ -3994,7 +4277,7 @@ class EtherDropApp(tk.Tk):
             self.speed_var.set(f"{pct:.1f}% — {human_bytes(done)} of {human_bytes(total)}")
         elif action == "done":
             self.progress["value"] = 100
-            self.status_var.set("Transfer completed and confirmed by both laptops.")
+            self.status_var.set("Folder repair complete." if "repaired" in data else "Transfer completed and confirmed by both laptops.")
             self.speed_var.set(f"Average: {human_bytes(data.get('average_bps', 0))}/s")
             self._release_keep_awake()
             self._refresh_send_state()

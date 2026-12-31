@@ -395,6 +395,29 @@ class InterfaceTests(unittest.TestCase):
         self.assertFalse(panel.accept_button.winfo_manager())
         self.assertTrue(panel.progress_area.winfo_manager())
 
+    def test_repair_offer_uses_the_selected_folder_and_reports_extras(self):
+        self.sender_screen()
+        self.app.role = 'receiver'
+        self.app.receiver = Mock()
+        decision = ed.IncomingTransferDecision()
+        self.app._handle_transfer_event('repair', 'incoming_offer', {
+            'decision': decision, 'peer': 'Friend', 'roots': ['Photos'],
+            'repair': True, 'file_count': 2, 'total': 8,
+        })
+        panel = self.app.transfer_dialog
+        with patch.object(ed.filedialog, 'askdirectory', return_value=''):
+            panel.repair_button.invoke()
+        self.assertFalse(decision.ready.is_set())
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(ed.filedialog, 'askdirectory', return_value=folder):
+                panel.repair_button.invoke()
+            self.assertEqual(decision.destination, Path(folder))
+        self.assertTrue(decision.repair)
+        self.assertFalse(panel.repair_button.winfo_manager())
+        panel.apply_event('done', {'repaired': 1, 'matching': 1, 'extras': ['private/']})
+        self.assertIn('1 extra', panel.message_var.get())
+        self.assertIn('private/', panel.log_text.get('1.0', 'end'))
+
     def test_group_selects_independent_diagnostics_and_cancels_one(self):
         self.sender_screen(wifi=True)
         group = ed.GroupTransferDialog(self.app, {

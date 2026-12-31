@@ -352,6 +352,92 @@ class NativeSaveTests(unittest.TestCase):
             self.assertEqual(list(destination.iterdir()), [destination / 'keep.txt'])
 
 
+class FolderRepairTests(unittest.TestCase):
+    def test_repairs_only_missing_and_changed_files_across_reconnect(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            source, destination = root / 'Photos', root / 'Local copy'
+            (source / 'empty').mkdir(parents=True)
+            (destination / 'local-only').mkdir(parents=True)
+            files = {'same.txt': b'matching', 'damaged.txt': b'fixed', 'missing.bin': b'a' * 65536,
+                     'different-size.txt': b'longer'}
+            for name, data in files.items():
+                (source / name).write_bytes(data)
+            (destination / 'same.txt').write_bytes(files['same.txt'])
+            (destination / 'damaged.txt').write_bytes(b'wrong')
+            (destination / 'different-size.txt').write_bytes(b'x')
+            (destination / 'local.txt').write_bytes(b'extra')
+            same_mtime = (destination / 'same.txt').stat().st_mtime_ns
+
+            receiving, sending = queue.Queue(), queue.Queue()
+            adapter = ed.WifiAdapter('test', 1, '127.0.0.1', 8)
+            receiver = ed.ReceiverService(adapter, receiving, threading.Lock())
+            sender = ed.Sender(adapter, sending, threading.Lock())
+            workers, checked = [], []
+            interrupted = threading.Event()
+            emit_transfer, file_digest = ed.emit_transfer, ed.repair_file_digest
+
+            def connect(_):
+                peer, incoming = socket.socketpair()
+                with sender.state_lock:
+                    sender.active_socket = peer
+                worker = threading.Thread(target=receiver._handle_connection, args=(incoming, ('127.0.0.2', 1)))
+                worker.start()
+                workers.append(worker)
+                return ed.TransferChannel(peer)
+
+            def emit(events, tid, action, **details):
+                emit_transfer(events, tid, action, **details)
+                if (events is receiving and action == 'progress' and details['current'] == 'missing.bin'
+                        and not interrupted.is_set()):
+                    interrupted.set()
+                    ed.close_transfer_socket(receiver.active_socket)
+
+            def digest(path, *args):
+                checked.append(path)
+                return file_digest(path, *args)
+
+            result = {}
+            with patch.object(sender, '_connect', connect), patch.object(ed, 'emit_transfer', emit), \
+                    patch.object(ed, 'repair_file_digest', digest), patch.object(ed, 'RECONNECT_DELAY', 0.05), \
+                    patch.object(ed, 'BLOCK_SIZE', 4096):
+                try:
+                    sender.send('127.0.0.2', 'Friend', [source], verify=False)
+                    deadline = time.monotonic() + 10
+                    while 'sent' not in result or 'received' not in result:
+                        self.assertLess(time.monotonic(), deadline, result)
+                        for events, direction in ((receiving, 'received'), (sending, 'sent')):
+                            try:
+                                _, _, action, data = events.get(timeout=0.02)
+                            except queue.Empty:
+                                continue
+                            self.assertNotIn(action, ('failed', 'cancelled', 'rejected'), data)
+                            if action == 'incoming_offer':
+                                self.assertTrue(data['repair'])
+                                data['decision'].accept(destination, repair=True)
+                            elif action == 'done':
+                                result[direction] = data
+                finally:
+                    sender.cancel()
+                    receiver.stop()
+                    for worker in workers:
+                        worker.join(2)
+
+            self.assertTrue(interrupted.is_set())
+            self.assertEqual(len(workers), 2)
+            self.assertCountEqual(checked, [base / name for base in (source, destination)
+                                           for name in ('same.txt', 'damaged.txt')])
+            self.assertEqual(result['received']['matching'], 1)
+            self.assertEqual(result['received']['repaired'], 3)
+            self.assertEqual(result['received']['extras'], ['local-only/', 'local.txt'])
+            self.assertEqual(result['sent']['done'], sum(len(data) for name, data in files.items() if name != 'same.txt'))
+            self.assertEqual((destination / 'same.txt').stat().st_mtime_ns, same_mtime)
+            self.assertEqual((destination / 'local.txt').read_bytes(), b'extra')
+            self.assertEqual({p.name for p in destination.iterdir()}, {*files, 'empty', 'local-only', 'local.txt'})
+            for name, data in files.items():
+                self.assertEqual((destination / name).read_bytes(), data)
+
+
 class AutomaticResumeTests(unittest.TestCase):
     def run_transfer(self, verify, wrap, outcome='resume'):
         with tempfile.TemporaryDirectory() as folder:
