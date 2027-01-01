@@ -4,6 +4,7 @@ import ipaddress
 import hashlib
 import ctypes
 import json
+import math
 import os
 import platform
 import queue
@@ -18,6 +19,7 @@ import threading
 import time
 import uuid
 import zlib
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -417,6 +419,7 @@ def configure_modern_theme(root: tk.Misc) -> None:
         ("CardMuted", 10, "normal", COLOR_SURFACE, COLOR_MUTED),
         ("MetricLabel", 10, "normal", COLOR_SURFACE, COLOR_MUTED),
         ("MetricValue", 14, "normal", COLOR_SURFACE, COLOR_TEXT),
+        ("RepairCount", 12, "bold", COLOR_BG, COLOR_TEXT),
         ("AccentText", 11, "normal", COLOR_BG, COLOR_ACCENT),
         ("Sync", 10, "normal", COLOR_SURFACE, COLOR_SUCCESS),
         ("Waiting", 10, "normal", COLOR_SURFACE, COLOR_MUTED),
@@ -1672,13 +1675,19 @@ class TransferChannel:
 def send_repair_list(channel, kind, entries) -> None:
     batch = []
     size = 0
+    last_sent = time.monotonic()
     for entry in entries:
         entry_size = len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 1
         if batch and (len(batch) == 128 or size + entry_size > MAX_CONTROL_FRAME // 2):
             channel.send({"type": kind, "entries": batch})
             batch, size = [], 0
+            last_sent = time.monotonic()
         batch.append(entry)
         size += entry_size
+        if kind == "repair_hashes" and time.monotonic() - last_sent >= 0.2:
+            channel.send({"type": kind, "entries": batch})
+            batch, size = [], 0
+            last_sent = time.monotonic()
     if batch:
         channel.send({"type": kind, "entries": batch})
     channel.send({"type": kind, "entries": []})
@@ -1704,8 +1713,36 @@ def repair_indexes(entries, count):
         last = index
 
 
-def repair_file_digest(path: Path, buffer: memoryview, channel, cancel_event) -> str:
-    before = path.stat()
+class RepairCheckProgress:
+    def __init__(self, events, transfer_id, file_count):
+        self.events = events
+        self.transfer_id = transfer_id
+        self.file_count = file_count
+        self.checked_files = 0
+        self.last_report = 0.0
+        self.report(force=True)
+
+    def file_checked(self):
+        self.checked_files += 1
+        self.report(force=self.checked_files == self.file_count)
+
+    def report(self, force=False):
+        now = time.monotonic()
+        if force or now - self.last_report >= 0.2:
+            emit_transfer(self.events, self.transfer_id, "repair_check", checked_files=self.checked_files,
+                          file_count=self.file_count)
+            self.last_report = now
+
+
+def file_signature(path: Path) -> tuple[int, int]:
+    info = path.stat()
+    return info.st_size, info.st_mtime_ns
+
+
+def repair_file_digest(path: Path, size: int, buffer: memoryview, channel, cancel_event) -> tuple[str, tuple[int, int]]:
+    before = file_signature(path)
+    if before[0] != size:
+        raise RuntimeError(f"File changed before checking it: {path}")
     digest = hashlib.sha256()
     with path.open("rb", buffering=0) as source:
         while True:
@@ -1717,10 +1754,9 @@ def repair_file_digest(path: Path, buffer: memoryview, channel, cancel_event) ->
             if not count:
                 break
             digest.update(buffer[:count])
-    after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+    if file_signature(path) != before:
         raise RuntimeError(f"File changed while checking it: {path}")
-    return digest.hexdigest()
+    return digest.hexdigest(), before
 
 
 @dataclass
@@ -1742,6 +1778,9 @@ class IncomingTransfer:
     cancel_reason: str = "Transfer cancelled by the receiver."
     aborted: bool = False
     repair_entries: list[tuple[int, Path, int]] | None = None
+    repair_matches: dict[Path, tuple[int, int]] = field(default_factory=dict)
+    repair_missing: set[Path] = field(default_factory=set)
+    repair_counts: dict[str, int] = field(default_factory=lambda: {"good": 0, "bad": 0, "missing": 0})
     repair_extras: list[str] = field(default_factory=list)
 
     @property
@@ -1978,11 +2017,24 @@ class ReceiverService:
         destination = session.decision.destination.resolve()
         if not session.offer.get("repair") or not destination.is_dir():
             raise ValueError("Folder repair requires a supported sender and an existing destination folder.")
-        emit_transfer(self.events, session.transfer_id, "phase", phase="Checking files",
-                      message="Comparing the selected folder with the sender's copy.")
+        tid = session.transfer_id
+        file_count = session.offer["file_count"]
+        counts = {"good": 0, "bad": 0, "missing": 0}
+        last_report = 0.0
+
+        def report(listed=None, force=False):
+            nonlocal last_report
+            now = time.monotonic()
+            if force or now - last_report >= 0.15:
+                emit_transfer(self.events, tid, "repair_circle", total=file_count, listed=listed, **counts)
+                last_report = now
+
+        emit_transfer(self.events, tid, "phase", phase="Checking file list",
+                      message="Looking for missing files and comparing file sizes.")
+        report(listed=0, force=True)
         channel.send({"type": "repair"})
         directories, files, candidates = [], [], []
-        expected = set()
+        expected, missing = set(), set()
         for name, size in receive_repair_list(channel.receive, "repair_manifest"):
             if session.cancel_event.is_set():
                 raise TransferCancelled(session.cancel_reason)
@@ -2005,29 +2057,54 @@ class ReceiverService:
                         raise ValueError(f"A local folder is in the way of the file {name}.")
                     if target.stat().st_size == size:
                         candidates.append(len(files))
+                    else:
+                        counts["bad"] += 1
+                else:
+                    missing.add(relative)
+                    counts["missing"] += 1
                 files.append((relative, size))
+                report(listed=len(files), force=len(files) == file_count)
 
-        if len(files) != session.offer["file_count"] or sum(size for _, size in files) != session.offer["total_bytes"]:
+        if len(files) != file_count or sum(size for _, size in files) != session.offer["total_bytes"]:
             raise ValueError("The repair manifest does not match the transfer offer.")
         send_repair_list(channel, "repair_candidates", candidates)
+        emit_transfer(self.events, tid, "phase", phase="Verifying file contents",
+                      message="Checking the contents of files that have the same size.")
+        report(force=True)
         buffer = memoryview(bytearray(BLOCK_SIZE))
+        digests = queue.SimpleQueue()
 
-        def local_digests():
-            for index in candidates:
-                relative, _ = files[index]
-                target = repair_target(destination, relative)
-                yield index, repair_file_digest(target, buffer, channel, session.cancel_event)
-
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            checked = executor.submit(lambda: list(local_digests()))
+        def hash_local_files():
             try:
-                remote_digests = list(receive_repair_list(channel.receive, "repair_hashes"))
+                for index in candidates:
+                    relative, size = files[index]
+                    target = repair_target(destination, relative)
+                    digests.put(repair_file_digest(target, size, buffer, channel, session.cancel_event))
+            except Exception as exc:
+                digests.put(exc)
+
+        matching = {}
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(hash_local_files)
+            try:
+                for index, remote in zip(candidates, receive_repair_list(channel.receive, "repair_hashes"), strict=True):
+                    result = digests.get()
+                    if isinstance(result, Exception):
+                        raise result
+                    local, signature = result
+                    if local == remote:
+                        matching[index] = signature
+                        counts["good"] += 1
+                    else:
+                        counts["bad"] += 1
+                    report()
             except TransferInterrupted:
                 channel.close()
                 raise
-            matching = {index for (index, local), remote in zip(checked.result(), remote_digests, strict=True)
-                        if local == remote}
+        report(force=True)
 
+        emit_transfer(self.events, tid, "phase", phase="Checking for extras",
+                      message="Looking for local files and folders to list in the results.")
         extras = []
         for current, dirs, names in os.walk(destination, followlinks=False):
             if session.cancel_event.is_set():
@@ -2041,6 +2118,9 @@ class ReceiverService:
             dirs[:] = [name for name in dirs if (parent / name).resolve() == parent / name]
 
         session.output = RepairOutput(destination, directories)
+        session.repair_matches = {files[i][0]: signature for i, signature in matching.items()}
+        session.repair_missing = missing
+        session.repair_counts = counts
         session.repair_extras = sorted(extras, key=str.casefold)
         session.repair_entries = [(i, path, size) for i, (path, size) in enumerate(files) if i not in matching]
 
@@ -2141,7 +2221,8 @@ class ReceiverService:
                             got = channel.receive_bytes(view[filled:wanted])
                             filled += got
                         block = view[:filled]
-                        target.write(block)
+                        if target.write(block) != filled:
+                            raise OSError(f"Could not write the full block to {relative.as_posix()}")
                         if session.hasher:
                             session.hasher.update(block)
                         session.offset += filled
@@ -2165,12 +2246,16 @@ class ReceiverService:
                 if session.cancel_event.is_set():
                     raise TransferCancelled(session.cancel_reason)
                 output.commit_file(relative, received_file)
+                category = "missing" if relative in session.repair_missing else "bad"
+                session.repair_counts[category] -= 1
+                session.repair_counts["good"] += 1
             # Save the checkpoint before acknowledging it: a lost ACK skips this file on reconnect.
             session.index += 1
             session.offset = 0
             session.current = None
             session.hasher = None
-            emit_transfer(self.events, tid, "file_done", index=session.index, path=relative.as_posix(), size=size, sha256=digest)
+            emit_transfer(self.events, tid, "file_done", index=session.index, path=relative.as_posix(), size=size, sha256=digest,
+                          repair_counts=session.repair_counts.copy() if repair is not None else None)
             channel.send({"type": "file_ok"})
 
         if channel.receive().get("type") != "done":
@@ -2178,6 +2263,11 @@ class ReceiverService:
         if session.cancel_event.is_set():
             raise TransferCancelled(session.cancel_reason)
         if repair is not None:
+            for relative, signature in session.repair_matches.items():
+                if session.cancel_event.is_set():
+                    raise TransferCancelled(session.cancel_reason)
+                if file_signature(repair_target(output.root, relative)) != signature:
+                    raise RuntimeError(f"A local file changed during repair: {relative.as_posix()}. Run repair again.")
             output.save(session.cancel_event, decision.owner)
         elif not output.wrap:
             emit_transfer(self.events, tid, "phase", phase="Saving files",
@@ -2281,7 +2371,7 @@ class Sender:
                     channel.close()
             time.sleep(RECONNECT_DELAY)
 
-    def _offer_repair_manifest(self, channel, response, items, directories, digests) -> None:
+    def _offer_repair_manifest(self, transfer_id, channel, response, items, directories, digests) -> None:
         def entries():
             for directory in directories:
                 yield directory, None
@@ -2289,21 +2379,28 @@ class Sender:
                 yield item.relative.partition("/")[2], item.size
 
         send_repair_list(channel, "repair_manifest", entries())
+        candidates = list(repair_indexes(receive_repair_list(response, "repair_candidates"), len(items)))
+        emit_transfer(self.events, transfer_id, "phase", phase="Verifying file contents",
+                      message="Checking the contents of files that have the same size.")
+        verification = RepairCheckProgress(self.events, transfer_id, len(candidates))
         buffer = memoryview(bytearray(BLOCK_SIZE))
 
         def hashes():
-            for index in repair_indexes(receive_repair_list(response, "repair_candidates"), len(items)):
+            for index in candidates:
                 item = items[index]
-                info = item.source.stat()
-                if (info.st_size, info.st_mtime_ns) != (item.size, item.modified_ns):
+                signature = item.size, item.modified_ns
+                if self.cancel_event.is_set():
+                    raise TransferCancelled("Transfer cancelled by the sender.")
+                if file_signature(item.source) != signature:
                     raise RuntimeError(f"Source file changed: {item.relative}. Send the transfer again.")
-                if item not in digests:
-                    digest = repair_file_digest(item.source, buffer, channel, self.cancel_event)
-                    info = item.source.stat()
-                    if (info.st_size, info.st_mtime_ns) != (item.size, item.modified_ns):
+                digest = digests.get(item)
+                if digest is None:
+                    digest, checked_signature = repair_file_digest(item.source, item.size, buffer, channel, self.cancel_event)
+                    if checked_signature != signature:
                         raise RuntimeError(f"Source file changed: {item.relative}. Send the transfer again.")
                     digests[item] = digest
-                yield digests[item]
+                verification.file_checked()
+                yield digest
 
         send_repair_list(channel, "repair_hashes", hashes())
 
@@ -2385,9 +2482,9 @@ class Sender:
                     if reply.get("type") in ("repair", "repair_selection") and not repair_available:
                         raise ValueError("Only a single shared folder supports repair.")
                     if reply.get("type") == "repair":
-                        emit_transfer(self.events, transfer_id, "phase", phase="Checking files",
-                                      message="Comparing files with the receiver's folder.")
-                        self._offer_repair_manifest(channel, response, offered_items, directories, repair_digests)
+                        emit_transfer(self.events, transfer_id, "phase", phase="Checking file list",
+                                      message="Sending file details for comparison.")
+                        self._offer_repair_manifest(transfer_id, channel, response, offered_items, directories, repair_digests)
                         reply = response()
                         if reply.get("type") != "repair_selection":
                             raise ValueError("The receiver did not send its repair selection.")
@@ -2479,6 +2576,12 @@ class Sender:
                         emit_transfer(self.events, transfer_id, "file_done", index=file_index + 1,
                                       path=item.relative, size=item.size, sha256=digest)
                         offset = 0
+                    if repairing:
+                        for item in offered_items:
+                            if self.cancel_event.is_set():
+                                raise TransferCancelled("Transfer cancelled by the sender.")
+                            if file_signature(item.source) != (item.size, item.modified_ns):
+                                raise RuntimeError(f"Source file changed during repair: {item.relative}. Send the transfer again.")
                     channel.send({"type": "done"})
                     if not wrap and not repairing:
                         emit_transfer(self.events, transfer_id, "phase", phase="Waiting for receiver",
@@ -2635,6 +2738,119 @@ def set_system_awake(required: bool) -> tuple[bool, str]:
     return True, "Released"
 
 
+@lru_cache(maxsize=8)
+def repair_circle_pixels(size, thickness):
+    center = size / 2
+    outer = center - 1
+    inner = outer - thickness
+    pixels = []
+    for y in range(size):
+        for x in range(size):
+            dx, dy = x + .5 - center, y + .5 - center
+            radius = math.hypot(dx, dy)
+            coverage = min(1, outer + .5 - radius, radius - inner + .5 if thickness else 1)
+            if coverage > 0:
+                angle = math.atan2(dx, -dy) / math.tau
+                spread = 1 / (math.tau * max(radius, 1))
+                samples = tuple((angle + spread * shift) % 1 for shift in (-.375, -.125, .125, .375))
+                pixels.append((3 * (y * size + x), coverage, samples))
+    return pixels
+
+
+def repair_circle_image(master, size, thickness, total, segments, track):
+    background = bytes.fromhex(COLOR_BG[1:])
+    stops, colors = [], []
+    position = 0
+    for count, color in segments:
+        if count and total:
+            position += count
+            stops.append(position / total)
+            colors.append(bytes.fromhex(color[1:]))
+    stops.append(1)
+    colors.append(bytes.fromhex(track[1:]))
+    image = bytearray(background * (size * size))
+    for offset, coverage, samples in repair_circle_pixels(size, thickness):
+        first = bisect_right(stops, samples[0])
+        last = bisect_right(stops, samples[-1])
+        if first == last:
+            rgb = colors[first]
+        else:
+            sample_colors = [colors[bisect_right(stops, angle)] for angle in samples]
+            rgb = tuple(sum(channels) / len(samples) for channels in zip(*sample_colors))
+        if coverage < 1 or first != last:
+            rgb = bytes(round(color * coverage + bg * (1 - coverage)) for color, bg in zip(rgb, background))
+        image[offset:offset + 3] = rgb
+    return tk.PhotoImage(master=master, format="PPM", data=f"P6\n{size} {size}\n255\n".encode() + image)
+
+
+class RepairCircle(ttk.Frame):
+    COLORS = {"good": "#2862CE", "bad": "#C73C4B", "missing": "#181B22"}
+
+    def __init__(self, parent, ui_scale):
+        super().__init__(parent, style="App.TFrame")
+        self.total = 0
+        self.counts = dict.fromkeys(self.COLORS, 0)
+        self.listed = None
+        self.download_start = None
+        self.draw_pending = False
+        self.diameter = round(150 * ui_scale)
+        self.thickness = round(11 * ui_scale)
+        self.chart = tk.Canvas(self, width=self.diameter, height=self.diameter,
+                               bg=COLOR_BG, highlightthickness=0)
+        self.chart.pack(side="left", padx=(0, round(32 * ui_scale)))
+        center = self.diameter / 2
+        self.ring = self.chart.create_image(0, 0, anchor="nw")
+        self.count_text = self.chart.create_text(center, center - 10 * ui_scale, fill=COLOR_TEXT,
+                                                 font=("Segoe UI", 16, "bold"))
+        self.stage_text = self.chart.create_text(center, center + 12 * ui_scale, fill=COLOR_MUTED, font=("Segoe UI", 10))
+        legend = ttk.Frame(self, style="App.TFrame")
+        legend.pack(side="left")
+        self.values = {}
+        for row, (name, color) in enumerate(self.COLORS.items()):
+            dot = repair_circle_image(legend, round(11 * ui_scale), 0, 1, [(1, color)], color)
+            swatch = ttk.Label(legend, image=dot)
+            swatch.image = dot
+            swatch.grid(row=row, column=0, padx=(0, round(10 * ui_scale)), pady=round(5 * ui_scale))
+            ttk.Label(legend, text=name.title()).grid(row=row, column=1, sticky="w")
+            value = self.values[name] = tk.StringVar(value="0")
+            ttk.Label(legend, textvariable=value, style="RepairCount.TLabel", width=7, anchor="e").grid(
+                row=row, column=2, sticky="e", padx=(round(14 * ui_scale), 0))
+
+    def draw(self, counts, listed=None):
+        self.counts = {name: counts[name] for name in self.COLORS}
+        self.listed = listed
+        if listed is not None:
+            self.download_start = None
+        if not self.draw_pending:
+            self.draw_pending = True
+            self.winfo_toplevel().after_idle(self._paint)
+
+    def _paint(self):
+        if not self.winfo_exists():
+            return
+        self.draw_pending = False
+        counts, listed = self.counts, self.listed
+        segments = []
+        for name, color in self.COLORS.items():
+            count = counts[name] if listed is None else 0
+            self.values[name].set(f"{count:,}")
+            segments.append((count, color))
+        if listed is not None:
+            segments = [(listed, "#9AA5B5")]
+        elif self.download_start is not None:
+            segments = [(self.download_start["good"], self.COLORS["good"])]
+            for name in ("bad", "missing"):
+                segments.append((self.download_start[name] - counts[name], self.COLORS["good"]))
+                segments.append((counts[name], self.COLORS[name]))
+
+        self.ring_image = repair_circle_image(self.chart, self.diameter, self.thickness, self.total, segments, COLOR_BORDER)
+        self.chart.itemconfigure(self.ring, image=self.ring_image)
+        checked = counts["good"] if self.download_start is not None else sum(count for count, _ in segments)
+        label = "files listed" if listed is not None else "files ready" if self.download_start is not None else "files checked"
+        self.chart.itemconfigure(self.count_text, text=f"{checked:,} / {self.total:,}")
+        self.chart.itemconfigure(self.stage_text, text=label)
+
+
 class TransferView(tk.Frame):
     def __init__(
         self,
@@ -2754,14 +2970,16 @@ class TransferView(tk.Frame):
         ttk.Label(self.overview, textvariable=self.peer_display_var, style="Hero.TLabel").pack(anchor="w")
         ttk.Label(self.overview, textvariable=self.contents_var, style="Subtitle.TLabel", wraplength=750).pack(anchor="w", pady=(8, 0))
         ttk.Label(self.overview, textvariable=self.message_var, style="Subtitle.TLabel", wraplength=750).pack(anchor="w", pady=(14, 20))
-        self.progress_area = ttk.Frame(self.overview, style="App.TFrame")
+        self.download_stack = ttk.Frame(self.overview, style="App.TFrame", height=1)
+        self.progress_area = ttk.Frame(self.download_stack, style="App.TFrame")
         self.progress = ttk.Progressbar(self.progress_area, maximum=100, style="Modern.Horizontal.TProgressbar")
         self.progress.pack(fill="x", pady=(4, 8))
         progress_line = ttk.Frame(self.progress_area, style="App.TFrame")
         progress_line.pack(fill="x")
         ttk.Label(progress_line, textvariable=self.transferred_var, style="Subtitle.TLabel").pack(side="left")
         ttk.Label(progress_line, textvariable=self.percent_var, style="Subtitle.TLabel").pack(side="right")
-        metrics = RoundedCard(self.overview, height=95)
+        self.repair_circle = RepairCircle(self.overview, self.ui_scale)
+        metrics = RoundedCard(self.download_stack, height=95)
         self.metrics_card = metrics
         for column, (label, variable) in enumerate((("Speed", self.rate_var), ("Time remaining", self.eta_var), ("Elapsed", self.elapsed_var))):
             box = ttk.Frame(metrics.body, style="Card.TFrame")
@@ -2817,10 +3035,38 @@ class TransferView(tk.Frame):
         self.fields_button.configure(style="Ghost.TButton" if log else "Selected.Ghost.TButton")
         self.log_button.configure(style="Selected.Ghost.TButton" if log else "Ghost.TButton")
 
-    def _show_progress(self):
+    def _show_progress(self, show_metrics=True):
+        repair_visible = bool(self.repair_circle.winfo_manager())
+        metrics_spacing = (round(22 * self.ui_scale), round(20 * self.ui_scale)) if repair_visible else (22, 16)
+        if not self.download_stack.winfo_manager():
+            if repair_visible:
+                self.repair_circle.download_start = self.repair_circle.counts.copy()
+                self.repair_circle.draw(self.repair_circle.counts)
+                self.download_stack.pack_propagate(False)
+                self.download_stack.pack(fill="x", before=self.repair_circle)
+                root = self.winfo_toplevel()
+
+                def reveal(step=0):
+                    if not self.winfo_exists():
+                        return
+                    height = self.progress_area.winfo_reqheight()
+                    if self.metrics_card.winfo_manager():
+                        height += self.metrics_card.winfo_reqheight() + sum(metrics_spacing)
+                    self.download_stack.configure(height=max(1, round(height * (1 - (1 - step / 15) ** 3))))
+                    if step < 15:
+                        root.after(16, reveal, step + 1)
+                    else:
+                        self.download_stack.pack_propagate(True)
+
+                root.after_idle(reveal)
+            else:
+                self.download_stack.pack(fill="x")
         if not self.progress_area.winfo_manager():
             self.progress_area.pack(fill="x")
-            self.metrics_card.pack(fill="x", pady=(22, 16))
+        if show_metrics and not self.metrics_card.winfo_manager():
+            self.metrics_card.pack(fill="x", pady=metrics_spacing)
+        elif not show_metrics:
+            self.metrics_card.pack_forget()
 
     def offer_destination_choice(self, callback, repair_callback=None) -> None:
         if self.accept_button:
@@ -2910,6 +3156,32 @@ class TransferView(tk.Frame):
         if action == "phase":
             self.set_phase(str(data.get("phase") or "Working"), str(data.get("message") or ""))
 
+        elif action == "repair_check":
+            if self.finished or self.cancel_requested:
+                return
+            self._show_progress(show_metrics=False)
+            checked, count = data["checked_files"], data["file_count"]
+            percent = checked / count if count else 1
+            self.progress["value"] = percent * 100
+            self.percent_var.set(f"{percent:.1%}")
+            files = f"{checked:,} / {count:,} files checked"
+            self.contents_var.set(self.details.get("Top-level items", ""))
+            self.transferred_var.set(files)
+            if checked == count:
+                self.message_var.set("Local check complete. Waiting for the comparison results.")
+            self.set_detail("Files checked", files)
+            self.last_activity_monotonic = time.monotonic()
+
+        elif action == "repair_circle":
+            if self.finished or self.cancel_requested:
+                return
+            self.contents_var.set(self.details.get("Top-level items", ""))
+            if not self.repair_circle.winfo_manager():
+                self.repair_circle.pack(anchor="w", padx=(round(16 * self.ui_scale), 0), pady=(0, 12))
+            self.repair_circle.total = data["total"]
+            self.repair_circle.draw(data, listed=data["listed"])
+            self.last_activity_monotonic = time.monotonic()
+
         elif action == "paused":
             self.instant_bps = 0.0
             self.last_progress_monotonic = None
@@ -2946,7 +3218,9 @@ class TransferView(tk.Frame):
             self.add_log("Direct TCP connection established.")
 
         elif action == "start":
-            self._show_progress()
+            has_download = not data.get("repair") or data.get("file_count", 0)
+            if has_download:
+                self._show_progress()
             self._hide_offer_actions()
             self.action_button.configure(text="Cancel transfer")
             self.transfer_started_monotonic = time.monotonic()
@@ -2966,7 +3240,12 @@ class TransferView(tk.Frame):
                 }
             )
             if data.get("repair"):
-                self.set_phase("Repairing folder", "Transferring the files that need repair.")
+                if has_download:
+                    self._apply_progress(data)
+                    self.set_phase("Repairing folder", "Downloading the files that need repair.")
+                else:
+                    self.contents_var.set(self.details.get("Top-level items", ""))
+                    self.set_phase("Finishing repair", "All source files already match.")
             else:
                 self.set_phase("Transferring", "Both laptops accepted the transfer and are synchronized.")
 
@@ -2988,6 +3267,8 @@ class TransferView(tk.Frame):
             self._apply_progress(data)
 
         elif action == "file_done":
+            if data.get("repair_counts") and self.repair_circle.winfo_manager():
+                self.repair_circle.draw(data["repair_counts"])
             self.set_detail("Files completed", data.get("index", 0))
             digest = str(data.get("sha256") or "")
             if digest:
@@ -4184,6 +4465,7 @@ class EtherDropApp(tk.Tk):
                 dialog._hide_offer_actions()
                 dialog.action_button.configure(text="Cancel transfer")
                 dialog.set_detail("Receiver destination", selected)
+                dialog.contents_var.set(dialog.details.get("Top-level items", ""))
                 dialog.set_phase("Checking files", "Preparing to compare folders.")
             else:
                 dialog.set_detail("Chosen destination parent", selected)

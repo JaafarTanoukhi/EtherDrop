@@ -123,6 +123,28 @@ class ReceiverOutputTests(unittest.TestCase):
         self.worker.join(5)
         self.assertFalse((self.destination / 'outside.txt').exists())
 
+    def test_repair_rejects_a_local_file_changed_after_the_scan(self):
+        local = self.destination / 'game.bin'
+        local.write_bytes(b'expected')
+        send = lambda frame: ed.send_frame(self.peer, frame)
+        receive = lambda: ed.recv_frame(self.peer)
+        send({'magic': ed.MAGIC, 'version': ed.PROTOCOL_VERSION, 'type': 'offer', 'transfer_id': 'test',
+              'hostname': 'Friend', 'verify': False, 'total_bytes': 8, 'file_count': 1, 'repair': True})
+        self.event('incoming_offer')['decision'].accept(self.destination, repair=True)
+        self.assertEqual(receive()['type'], 'repair')
+        send({'type': 'repair_manifest', 'entries': [['game.bin', 8]]})
+        send({'type': 'repair_manifest', 'entries': []})
+        self.assertEqual(list(ed.receive_repair_list(receive, 'repair_candidates')), [0])
+        send({'type': 'repair_hashes', 'entries': [ed.hashlib.sha256(b'expected').hexdigest()]})
+        send({'type': 'repair_hashes', 'entries': []})
+        self.assertEqual(list(ed.receive_repair_list(receive, 'repair_selection')), [])
+        self.assertEqual(receive()['type'], 'accept')
+        local.write_bytes(b'changed after scan')
+        send({'type': 'done'})
+        self.assertEqual(receive()['type'], 'error')
+        self.assertIn('A local file changed during repair', self.event('failed')['message'])
+        self.assertEqual(local.read_bytes(), b'changed after scan')
+
     def test_unwrapped_transfer_merges_existing_folder_without_wrapper(self):
         (self.destination / 'Photos').mkdir()
         (self.destination / 'Photos/keep.txt').write_bytes(b'existing')
@@ -353,24 +375,60 @@ class NativeSaveTests(unittest.TestCase):
 
 
 class FolderRepairTests(unittest.TestCase):
-    def test_repairs_only_missing_and_changed_files_across_reconnect(self):
+    def interrupt_download(self, adapter, destination, files):
+        events = queue.Queue()
+        receiver = ed.ReceiverService(adapter, events, threading.Lock())
+        peer, incoming = socket.socketpair()
+        worker = threading.Thread(target=receiver._handle_connection, args=(incoming, ('127.0.0.2', 1)))
+        worker.start()
+        channel = ed.TransferChannel(peer)
+        try:
+            channel.send({'type': 'offer', 'magic': ed.MAGIC, 'version': ed.PROTOCOL_VERSION,
+                          'transfer_id': 'interrupted-download', 'verify': False, 'wrap': True, 'roots': ['Photos'],
+                          'total_bytes': sum(map(len, files.values())), 'file_count': len(files)})
+            _, _, action, offer = events.get(timeout=5)
+            self.assertEqual(action, 'incoming_offer')
+            offer['decision'].accept(destination)
+            response = channel.receive()
+            self.assertEqual(response['type'], 'accept')
+            received = Path(response['destination']) / 'Photos'
+            for name in ('same.txt', 'damaged.txt', 'partial.bin'):
+                payload = files[name]
+                channel.send({'type': 'file', 'path': 'Photos/' + name, 'size': len(payload)})
+                channel.send_bytes(payload[:4096])
+                if name != 'partial.bin':
+                    self.assertEqual(channel.receive()['type'], 'file_ok')
+            while True:
+                _, _, action, data = events.get(timeout=5)
+                if action == 'progress' and data['current'] == 'Photos/partial.bin':
+                    break
+        finally:
+            # Lose the connection without cancelling or reconnecting either original session.
+            channel.close()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual((received / 'partial.bin').read_bytes(), files['partial.bin'][:4096])
+        self.assertFalse((received / 'missing.bin').exists())
+        return received
+
+    def test_repairs_a_previous_interrupted_download_across_reconnect(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
-            source, destination = root / 'Photos', root / 'Local copy'
+            source = root / 'Photos'
             (source / 'empty').mkdir(parents=True)
-            (destination / 'local-only').mkdir(parents=True)
             files = {'same.txt': b'matching', 'damaged.txt': b'fixed', 'missing.bin': b'a' * 65536,
-                     'different-size.txt': b'longer'}
+                     'partial.bin': b'b' * 65536}
             for name, data in files.items():
                 (source / name).write_bytes(data)
-            (destination / 'same.txt').write_bytes(files['same.txt'])
+            adapter = ed.WifiAdapter('test', 1, '127.0.0.1', 8)
+            with patch.object(ed, 'BLOCK_SIZE', 4096):
+                destination = self.interrupt_download(adapter, root / 'Received', files)
+            (destination / 'local-only').mkdir()
             (destination / 'damaged.txt').write_bytes(b'wrong')
-            (destination / 'different-size.txt').write_bytes(b'x')
             (destination / 'local.txt').write_bytes(b'extra')
             same_mtime = (destination / 'same.txt').stat().st_mtime_ns
 
             receiving, sending = queue.Queue(), queue.Queue()
-            adapter = ed.WifiAdapter('test', 1, '127.0.0.1', 8)
             receiver = ed.ReceiverService(adapter, receiving, threading.Lock())
             sender = ed.Sender(adapter, sending, threading.Lock())
             workers, checked = [], []
@@ -398,6 +456,7 @@ class FolderRepairTests(unittest.TestCase):
                 return file_digest(path, *args)
 
             result = {}
+            ring, repairs, sender_checks = [], [], []
             with patch.object(sender, '_connect', connect), patch.object(ed, 'emit_transfer', emit), \
                     patch.object(ed, 'repair_file_digest', digest), patch.object(ed, 'RECONNECT_DELAY', 0.05), \
                     patch.object(ed, 'BLOCK_SIZE', 4096):
@@ -415,6 +474,12 @@ class FolderRepairTests(unittest.TestCase):
                             if action == 'incoming_offer':
                                 self.assertTrue(data['repair'])
                                 data['decision'].accept(destination, repair=True)
+                            elif action == 'repair_circle':
+                                ring.append(data)
+                            elif action == 'file_done' and direction == 'received':
+                                repairs.append(data['repair_counts'])
+                            elif action == 'repair_check':
+                                sender_checks.append(data)
                             elif action == 'done':
                                 result[direction] = data
                 finally:
@@ -430,6 +495,9 @@ class FolderRepairTests(unittest.TestCase):
             self.assertEqual(result['received']['matching'], 1)
             self.assertEqual(result['received']['repaired'], 3)
             self.assertEqual(result['received']['extras'], ['local-only/', 'local.txt'])
+            self.assertEqual(ring[-1], {'total': 4, 'listed': None, 'good': 1, 'bad': 2, 'missing': 1})
+            self.assertEqual(repairs[-1], {'good': 4, 'bad': 0, 'missing': 0})
+            self.assertEqual(sender_checks[-1], {'checked_files': 2, 'file_count': 2})
             self.assertEqual(result['sent']['done'], sum(len(data) for name, data in files.items() if name != 'same.txt'))
             self.assertEqual((destination / 'same.txt').stat().st_mtime_ns, same_mtime)
             self.assertEqual((destination / 'local.txt').read_bytes(), b'extra')
